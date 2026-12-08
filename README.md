@@ -33,20 +33,41 @@ El oráculo es la respuesta (ids), no el SQL: el SQL de Odoo queda en el fixture
 `go_orm_bench_ar/` es un módulo aparte para medir dónde Go hace diferencia: procesamiento que en Odoo es Python, no SQL.
 
 - `populate/ar_invoices.xml`: blueprint de `populate` con facturas argentinas preimpresas (sin factura electrónica): 1.000 clientes RI y CF con CUIT válido, facturas y notas de crédito A y B, IVA 21% y 10,5%. Base 5.000 facturas; `--scale 20` da unas 100.000. Las facturas que quedan sin líneas se borran antes de validar.
+- `populate/ar_invoices_hard.xml`: 600 facturas más, para correr después del anterior, con casos fuera del camino simple: percepción de IVA, IVA exento y no gravado (Go los calcula), IVA con precio incluido y percepción de importe fijo (Go los rechaza).
 - `populate/__init__.py`: generador `ar.cuit`. `odoo-bin populate` no importa las carpetas `populate/`, por eso el módulo lo importa desde su `__init__`.
-- `go/vatbook/`: los TXT de ARCA del Libro IVA Ventas (`Ventas.txt`, `IVA_Ventas.txt`), portados de `l10n_ar_reports`. Odoo pasa cada factura por el motor de impuestos; Go toma las bases y los impuestos de los apuntes guardados, con el mismo redondeo de la compañía (`round_globally` redondea la base del grupo una sola vez). Solo ventas; un partner del exterior da `ErrUnsupported`.
+- `go/vatbook/`: los TXT de ARCA del Libro IVA Ventas (`Ventas.txt`, `IVA_Ventas.txt`), portados de `l10n_ar_reports`.
+- `go/vatbook/testdata/odoo_vatbook.py`: Odoo exporta los mismos archivos (el oráculo). `python_vatbook.py`: el mismo método de Go escrito en Python, como control.
+
+### Qué hace distinto
+
+Odoo arma cada factura con `_get_rounded_base_and_tax_lines`, que vuelve a correr el motor de impuestos sobre cada línea, y lo llama dos veces por factura: una para las alícuotas (`_get_vat()` sin `base_lines`) y otra para el comprobante. En el perfil es el 78% del tiempo.
+
+Go no corre el motor: toma el impuesto de los apuntes de impuesto guardados y calcula la base como `precio × (1 − descuento) × cantidad`, redondeada como la compañía (`round_globally` redondea la base de cada alícuota una sola vez). Eso es igual al motor solo en el caso simple. Una factura con algo de esto se rechaza (falla cerrado) o, con `-skip-unsupported`, queda afuera y se lista en `unsupported.txt`:
+
+- impuesto que no es porcentual (fijo, división, grupo);
+- precio con impuesto incluido (`price_include_override`, o la compañía si está vacío);
+- impuesto que afecta la base de otros (`include_base_amount`);
+- dos impuestos con el mismo código de IVA en una línea o, con `round_globally`, en la factura;
+- líneas de redondeo, pronto pago, descuento global o no deducibles.
+
+Solo ventas; un partner del exterior da `ErrUnsupported`.
 
 ```
 odoo-bin db init godoot_ar --country ar --language es_AR
 odoo-bin -d godoot_ar -i l10n_ar_reports,populate,go_orm,go_orm_bench_ar
 odoo-bin -d godoot_ar -u populate     # para que populate encuentre el blueprint
 odoo-bin populate -d godoot_ar -b go_orm_bench_ar.ar_invoices --seed 42 -j 4 [--scale 20]
-GODOOT_DB=godoot_ar ./godoot vatbook  # Odoo y Go, con tiempos, y compara byte a byte
+odoo-bin populate -d godoot_ar -b go_orm_bench_ar.ar_invoices_hard --seed 7   # opcional
+GODOOT_DB=godoot_ar ./godoot vatbook  # Go, Python y Odoo, con tiempos, y compara byte a byte
 ```
 
-| Facturas | Odoo | Go | Archivos |
-|---:|---:|---:|---|
-| 4.749 | 28,8 s | 0,7 s | idénticos |
+| Base | Facturas en el TXT | Odoo | Mismo método en Python | Go | Archivos |
+|---|---:|---:|---:|---:|---|
+| simple | 4.749 | 18,6 s | 0,82 s | 0,49 s | idénticos |
+| con casos difíciles | 5.104 (222 rechazadas) | 20,2 s | 0,91 s | 0,53 s | idénticos |
+| simple, `--scale 20` | 94.975 | 434,9 s | 14,6 s | 9,0 s | idénticos |
+
+Casi toda la ganancia viene del método (no recalcular y leer por conjuntos), no de Go: la misma estrategia en Python baja de 435 s a 15 s con 95.000 facturas, y Go suma 1,6× sobre eso. La base de 95.000 facturas (550.000 apuntes, 1 GB) tarda 1 h 12 min en cargarse: la validación es secuencial.
 
 ## Notas de Odoo 20
 
