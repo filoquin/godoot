@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <!--
+        Argentine customer invoices on the pre-printed sales journal (no
+        electronic invoicing), with VAT 21% and 10.5%. Base count: 5,000
+        invoices (about 5% are dropped for having no lines); scale 20 gives
+        about 100,000.
+    -->
+    <record id="ar_invoices" model="populate.blueprint">
+        <field name="name">Go ORM: Argentine invoices</field>
+        <field name="definition_xml" type="xml">
+            <create model="res.partner" count="1000" id="customers" scale="False">
+                <value name="counter" generator="misc.counter" start="1"/>
+                <value name="kind" generator="choice.sample" values="{'ri': 6, 'cf': 4}"/>
+                <field name="name" eval="f'Cliente {counter:06}'" unique="True"/>
+                <field name="is_company" eval="kind == 'ri'"/>
+                <field name="country_id" eval="env.ref('base.ar').id"/>
+                <field name="vat" generator="ar.cuit" unique="True"/>
+                <field name="l10n_ar_afip_responsibility_type_id"
+                       eval="env.ref('l10n_ar.res_IVARI').id if kind == 'ri' else env.ref('l10n_ar.res_CF').id"/>
+            </create>
+
+            <create model="account.move" count="5000" id="invoices" context="{'mail_auto_subscribe_no_notify': True, 'tracking_disable': True}">
+                <field name="partner_id" ref="customers"/>
+                <field name="journal_id" generator="relation.one" domain="[('type', '=', 'sale'), ('l10n_ar_afip_pos_system', '=', 'II_IM')]"/>
+                <field name="move_type" values="{'out_invoice': 9, 'out_refund': 1}"/>
+                <field name="invoice_date" start="today -1y" end="today"/>
+                <field name="date" eval="invoice_date"/>
+            </create>
+
+            <create model="account.move.line" count="15000" id="invoice_lines" context="{'check_move_validity': False, 'tracking_disable': True}">
+                <value name="counter" generator="misc.counter" start="1"/>
+                <field name="move_id" ref="invoices" partition="True"/>
+                <field name="name" eval="f'Item {counter}'"/>
+                <field name="account_id" eval="env['account.move'].browse(move_id).journal_id.default_account_id.id"/>
+                <field name="quantity" start="1.0" end="20.0" distribution="exponential(rate=0.3)"/>
+                <field name="price_unit" start="100.0" end="200000.0" distribution="exponential(rate=0.0001)"/>
+                <field name="tax_ids" generator="relation.many" count="1" std="0"
+                       domain="[('type_tax_use', '=', 'sale'), ('amount_type', '=', 'percent'), ('amount', 'in', (21.0, 10.5))]"/>
+            </create>
+
+            <!-- lines are spread at random: drop the few invoices left without any -->
+            <function model="account.move" name="unlink" ref="invoices" domain="[('line_ids', '=', False)]" batched="True" parallel="False"/>
+
+            <!-- sequential: the document number sequence is locked per journal -->
+            <function model="account.move" name="_post" ref="invoices" batched="True" parallel="False">
+                <arg name="soft" eval="False"/>
+            </function>
+        </field>
+    </record>
+</odoo>
