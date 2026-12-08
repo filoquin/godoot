@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <!--
+        Cases outside the simple path of the Go port, to run after
+        ar_invoices: VAT and IIBB perceptions, exempt and untaxed VAT (Go must
+        compute them), price included VAT and a fixed perception (Go must refuse
+        them). 600 invoices. Taxes are found by fields or xmlid, never by
+        name: populate runs in en_US.
+    -->
+    <record id="ar_invoices_hard" model="populate.blueprint">
+        <field name="name">Go ORM: Argentine invoices, hard cases</field>
+        <field name="definition_xml" type="xml">
+            <function model="account.tax" name="copy" batched="True" parallel="False"
+                      domain="[('type_tax_use', '=', 'sale'), ('amount_type', '=', 'percent'), ('amount', '=', 21.0), ('tax_group_id.l10n_ar_vat_afip_code', '=', '5')]">
+                <arg eval="{'name': 'IVA 21% incluido (godoot)', 'price_include_override': 'tax_included'}"/>
+            </function>
+            <function model="account.tax" name="copy" batched="True" parallel="False" context="{'active_test': False}"
+                      domain="[('type_tax_use', '=', 'sale'), ('active', '=', False), ('tax_group_id.l10n_ar_tribute_afip_code', '=', '06')]">
+                <arg eval="{'name': 'Perc IVA 3% (godoot)', 'amount': 3.0, 'active': True}"/>
+            </function>
+            <function model="account.tax" name="copy" batched="True" parallel="False" context="{'active_test': False}"
+                      domain="[('type_tax_use', '=', 'sale'), ('active', '=', False), ('tax_group_id.l10n_ar_tribute_afip_code', '=', '06')]">
+                <arg eval="{'name': 'Perc IVA fija (godoot)', 'amount_type': 'fixed', 'amount': 50.0, 'active': True}"/>
+            </function>
+
+            <function model="account.tax" name="copy" batched="True" parallel="False" context="{'active_test': False, 'lang': 'en_US'}"
+                      domain="[('type_tax_use', '=', 'sale'), ('name', '=', 'P. IIBB CABA 0%')]">
+                <arg eval="{'name': 'P. IIBB CABA 3% (godoot)', 'amount': 3.0, 'active': True}"/>
+            </function>
+
+            <create model="account.move" count="600" id="hard_invoices" scale="False"
+                    context="{'mail_auto_subscribe_no_notify': True, 'tracking_disable': True}">
+                <field name="partner_id" generator="relation.one" domain="[('name', '=like', 'Cliente %')]"/>
+                <field name="journal_id" generator="relation.one" domain="[('type', '=', 'sale'), ('l10n_ar_afip_pos_system', '=', 'II_IM')]"/>
+                <field name="move_type" values="{'out_invoice': 9, 'out_refund': 1}"/>
+                <field name="invoice_date" start="today -1y" end="today"/>
+                <field name="date" eval="invoice_date"/>
+            </create>
+
+            <create model="account.move.line" count="1800" scale="False" context="{'check_move_validity': False, 'tracking_disable': True}">
+                <value name="counter" generator="misc.counter" start="1"/>
+                <value name="kind" generator="choice.sample" values="{'plain': 3, 'perc': 2, 'perc_iibb': 2, 'two_perc': 1, 'exempt': 1, 'untaxed': 1, 'included': 1, 'fixed': 1}"/>
+                <field name="move_id" ref="hard_invoices" partition="True"/>
+                <field name="name" eval="f'Item especial {counter}'"/>
+                <field name="account_id" eval="env['account.move'].browse(move_id).journal_id.default_account_id.id"/>
+                <field name="quantity" start="1.0" end="20.0" distribution="exponential(rate=0.3)"/>
+                <field name="price_unit" start="100.0" end="200000.0" distribution="exponential(rate=0.0001)"/>
+                <value name="taxes" eval="{
+                    'plain': ['ri_tax_vat_21_ventas'],
+                    'perc': ['ri_tax_vat_21_ventas', 'Perc IVA 3% (godoot)'],
+                    'perc_iibb': ['ri_tax_vat_21_ventas', 'P. IIBB CABA 3% (godoot)'],
+                    'two_perc': ['ri_tax_vat_10_ventas', 'Perc IVA 3% (godoot)', 'P. IIBB CABA 3% (godoot)'],
+                    'exempt': ['ri_tax_vat_exento_ventas_nacional'],
+                    'untaxed': ['ri_tax_vat_no_gravado_ventas'],
+                    'included': ['IVA 21% incluido (godoot)'],
+                    'fixed': ['ri_tax_vat_10_ventas', 'Perc IVA fija (godoot)'],
+                }[kind]"/>
+                <!-- chart taxes by xmlid, the copies made above by name -->
+                <field name="tax_ids" eval="[(6, 0, [
+                    env['account.tax'].search([('name', '=', t)], limit=1).id if '(godoot)' in t
+                    else env['account.chart.template'].ref(t).id
+                    for t in taxes])]"/>
+            </create>
+
+            <function model="account.move" name="unlink" ref="hard_invoices" domain="[('line_ids', '=', False)]" batched="True" parallel="False"/>
+            <function model="account.move" name="_post" ref="hard_invoices" batched="True" parallel="False">
+                <arg name="soft" eval="False"/>
+            </function>
+        </field>
+    </record>
+</odoo>

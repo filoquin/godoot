@@ -24,6 +24,14 @@ type Options struct {
 	CompanyIDs []int64
 	DateFrom   string // YYYY-MM-DD, optional
 	DateTo     string // YYYY-MM-DD
+	// SkipUnsupported leaves out the invoices this port can not compute
+	// (listed in Result.Unsupported) instead of failing.
+	SkipUnsupported bool
+}
+
+type Result struct {
+	Vouchers, Aliquots []byte
+	Unsupported        map[int64]string // invoice id: reason
 }
 
 // documents valid as both invoice and refund: refunds are reported negative
@@ -44,6 +52,8 @@ type taxInfo struct {
 	vatCode     string // tax group l10n_ar_vat_afip_code, "" if none
 	tributeCode string // tax group l10n_ar_tribute_afip_code
 	profits     bool   // tax group is "percepción ganancias"
+	// why the base of this tax is not price_unit * (1 - discount) * quantity, "" if it is
+	unsupported string
 }
 
 type partnerInfo struct {
@@ -69,12 +79,15 @@ type invoice struct {
 	vatTax     map[string]int64   // tax per VAT code
 	tributeTax map[string]int64
 	profitsTax int64
-	anyVatTax  bool // a line has a tax whose group has a VAT code other than "0"
+	anyVatTax  bool                      // a line has a tax whose group has a VAT code other than "0"
+	vatTaxIDs  map[string]map[int64]bool // taxes per VAT code, on base lines
+	// set when the amounts can not be taken from the stored lines
+	unsupported string
 }
 
 // SaleTXT returns the vouchers file (Ventas.txt) and the aliquots file
 // (IVA_Ventas.txt), byte for byte as Odoo exports them.
-func SaleTXT(ctx context.Context, env *orm.Env, opts Options) (vouchers, aliquots []byte, err error) {
+func SaleTXT(ctx context.Context, env *orm.Env, opts Options) (*Result, error) {
 	invDomain := orm.Domain{
 		orm.C("l10n_latam_document_type_id.code", "!=", false),
 		orm.C("journal_id.type", "in", []any{"sale"}),
@@ -91,21 +104,37 @@ func SaleTXT(ctx context.Context, env *orm.Env, opts Options) (vouchers, aliquot
 
 	invs, err := loadInvoices(ctx, env, invDomain)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if err := loadAmounts(ctx, env, invDomain, invs); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	partners, err := loadPartners(ctx, env, invs)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
+	}
+
+	res := &Result{Unsupported: map[int64]string{}}
+	for _, inv := range invs.list {
+		if inv.unsupported != "" {
+			res.Unsupported[inv.id] = inv.unsupported
+		}
+	}
+	if len(res.Unsupported) > 0 && !opts.SkipUnsupported {
+		for id, why := range res.Unsupported {
+			return nil, fmt.Errorf("%w: %d invoices, e.g. %d: %s", ErrUnsupported, len(res.Unsupported), id, why)
+		}
 	}
 
 	var cbte, alic bytes.Buffer
-	for i, inv := range invs.list {
+	first := true
+	for _, inv := range invs.list {
+		if inv.unsupported != "" {
+			continue
+		}
 		pos, number, err := numberParts(inv)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		rows := aliquotRows(inv, pos, number)
 		for _, r := range rows {
@@ -116,14 +145,16 @@ func SaleTXT(ctx context.Context, env *orm.Env, opts Options) (vouchers, aliquot
 		}
 		row, err := voucherRow(inv, partners, pos, number, len(rows))
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-		if i > 0 {
+		if !first {
 			cbte.WriteString("\r\n")
 		}
+		first = false
 		cbte.Write(latin1(row))
 	}
-	return cbte.Bytes(), alic.Bytes(), nil
+	res.Vouchers, res.Aliquots = cbte.Bytes(), alic.Bytes()
+	return res, nil
 }
 
 type invoiceSet struct {
@@ -164,6 +195,7 @@ func loadInvoices(ctx context.Context, env *orm.Env, domain orm.Domain) (*invoic
 			vatBase:      map[string]int64{},
 			vatTax:       map[string]int64{},
 			vatRaw:       map[string]float64{},
+			vatTaxIDs:    map[string]map[int64]bool{},
 			tributeTax:   map[string]int64{},
 		}
 		set.list = append(set.list, inv)
@@ -203,7 +235,8 @@ func readCurrencies(ctx context.Context, env *orm.Env, recs []orm.Record) (map[i
 func loadAmounts(ctx context.Context, env *orm.Env, invDomain orm.Domain, invs *invoiceSet) error {
 	lines, err := env.Model("account.move.line").SearchRead(ctx, orm.Domain{
 		orm.C("move_id", "any", invDomain),
-		orm.C("display_type", "in", []any{"product", "tax"}),
+		orm.C("display_type", "in", []any{"product", "tax", "rounding", "epd", "discount",
+			"non_deductible_product", "non_deductible_product_total", "non_deductible_tax"}),
 	}, []string{"move_id", "display_type", "tax_ids", "tax_line_id", "price_subtotal", "amount_currency",
 		"price_unit", "quantity", "discount"},
 		orm.SearchOptions{Order: "id"})
@@ -220,13 +253,23 @@ func loadAmounts(ctx context.Context, env *orm.Env, invDomain orm.Domain, invs *
 			taxIDs[id] = true
 		}
 	}
-	taxes, err := loadTaxes(ctx, env, keys(taxIDs))
+	company, err := readCompany(ctx, env)
+	if err != nil {
+		return err
+	}
+	taxes, err := loadTaxes(ctx, env, keys(taxIDs), company.priceInclude)
 	if err != nil {
 		return err
 	}
 	for _, l := range lines {
 		inv := invs.byID[m2o(l["move_id"])]
 		if inv == nil {
+			continue
+		}
+		switch kind := str(l["display_type"]); kind {
+		case "tax", "product":
+		default:
+			inv.markUnsupported(kind + " line")
 			continue
 		}
 		if str(l["display_type"]) == "tax" {
@@ -248,9 +291,21 @@ func loadAmounts(ctx context.Context, env *orm.Env, invDomain orm.Domain, invs *
 		}
 		seen := map[string]bool{}
 		for _, id := range ids {
-			code := taxes[id].vatCode
+			t := taxes[id]
+			if t.unsupported != "" {
+				inv.markUnsupported(t.unsupported)
+			}
+			code := t.vatCode
 			if code != "" && code != "0" {
 				inv.anyVatTax = true
+				if seen[code] {
+					// Odoo rounds and spreads the base per tax, not per VAT code
+					inv.markUnsupported("two taxes with VAT code " + code + " on one line")
+				}
+				if inv.vatTaxIDs[code] == nil {
+					inv.vatTaxIDs[code] = map[int64]bool{}
+				}
+				inv.vatTaxIDs[code][id] = true
 			}
 			if !seen[code] {
 				seen[code] = true
@@ -258,13 +313,14 @@ func loadAmounts(ctx context.Context, env *orm.Env, invDomain orm.Domain, invs *
 			}
 		}
 	}
-	globally, err := roundsGlobally(ctx, env)
-	if err != nil {
-		return err
-	}
-	if globally {
+	if company.roundGlobally {
 		// round_globally: the base of a group is its unrounded total, rounded once
 		for _, inv := range invs.list {
+			for code, ids := range inv.vatTaxIDs {
+				if len(ids) > 1 {
+					inv.markUnsupported("several taxes with VAT code " + code)
+				}
+			}
 			for code, raw := range inv.vatRaw {
 				inv.vatBase[code] = int64(math.Round(floatRound(raw, 2) * 100))
 			}
@@ -281,19 +337,33 @@ func (inv *invoice) addVatBase(code string, base int64, raw float64) {
 	inv.vatRaw[code] += raw
 }
 
-// roundsGlobally tells whether the company of the env rounds taxes globally
-// (tax_calculation_rounding_method); otherwise bases are rounded per line.
-func roundsGlobally(ctx context.Context, env *orm.Env) (bool, error) {
-	recs, err := env.Model("res.company").Browse(env.Ctx.CompanyID).Read(ctx, []string{"tax_calculation_rounding_method"})
-	if err != nil || len(recs) == 0 {
-		return false, fmt.Errorf("vatbook: read company: %w", err)
+func (inv *invoice) markUnsupported(why string) {
+	if inv.unsupported == "" {
+		inv.unsupported = why
 	}
-	return str(recs[0]["tax_calculation_rounding_method"]) == "round_globally", nil
+}
+
+type companySettings struct {
+	roundGlobally bool // tax_calculation_rounding_method; otherwise bases are rounded per line
+	priceInclude  bool // account_price_include: default of taxes without price_include_override
+}
+
+func readCompany(ctx context.Context, env *orm.Env) (companySettings, error) {
+	recs, err := env.Model("res.company").Browse(env.Ctx.CompanyID).
+		Read(ctx, []string{"tax_calculation_rounding_method", "account_price_include"})
+	if err != nil || len(recs) == 0 {
+		return companySettings{}, fmt.Errorf("vatbook: read company: %w", err)
+	}
+	return companySettings{
+		roundGlobally: str(recs[0]["tax_calculation_rounding_method"]) == "round_globally",
+		priceInclude:  str(recs[0]["account_price_include"]) == "tax_included",
+	}, nil
 }
 
 // loadTaxes reads taxes by id: account.tax overrides _search, so it can not be searched from Go.
-func loadTaxes(ctx context.Context, env *orm.Env, ids []int64) (map[int64]taxInfo, error) {
-	recs, err := env.Model("account.tax").Browse(ids...).Read(ctx, []string{"tax_group_id"})
+func loadTaxes(ctx context.Context, env *orm.Env, ids []int64, companyPriceInclude bool) (map[int64]taxInfo, error) {
+	recs, err := env.Model("account.tax").Browse(ids...).
+		Read(ctx, []string{"tax_group_id", "amount_type", "price_include_override", "include_base_amount"})
 	if err != nil {
 		return nil, err
 	}
@@ -313,7 +383,17 @@ func loadTaxes(ctx context.Context, env *orm.Env, ids []int64) (map[int64]taxInf
 	}
 	out := map[int64]taxInfo{}
 	for _, t := range recs {
-		out[t["id"].(int64)] = byGroup[m2o(t["tax_group_id"])]
+		info := byGroup[m2o(t["tax_group_id"])]
+		override := str(t["price_include_override"])
+		switch {
+		case str(t["amount_type"]) != "percent":
+			info.unsupported = str(t["amount_type"]) + " tax"
+		case override == "tax_included" || (override == "" && companyPriceInclude):
+			info.unsupported = "price included tax"
+		case t["include_base_amount"] == true:
+			info.unsupported = "tax affecting the base of other taxes"
+		}
+		out[t["id"].(int64)] = info
 	}
 	return out, nil
 }
